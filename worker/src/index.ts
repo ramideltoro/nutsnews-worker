@@ -1414,7 +1414,8 @@ const DEFAULT_WORKER_SUBREQUEST_RESERVE = 3;
 const HARD_MAX_WORKER_SUBREQUEST_RESERVE = 100;
 const MAX_ESTIMATED_SUBREQUESTS_PER_RUN = DEFAULT_WORKER_SUBREQUEST_SOFT_LIMIT;
 const RESERVED_NON_FEED_SUBREQUESTS_PER_RUN = 10;
-const SUMMARY_PERSISTENCE_SUBREQUEST_RESERVE = 3;
+const ARTICLE_PUBLICATION_SUBREQUESTS = 2; // Publish the article and refresh the database feed snapshot.
+const SUMMARY_PERSISTENCE_SUBREQUEST_RESERVE = 2 + ARTICLE_PUBLICATION_SUBREQUESTS;
 const SUMMARY_TRANSLATION_RECOVERY_LOOKUP_SUBREQUESTS = 3;
 const FEED_HEALTH_PERSISTENCE_SUBREQUESTS = 2;
 const KV_RUN_STATE_SAVE_SUBREQUESTS = 2;
@@ -1456,10 +1457,6 @@ const PUBLIC_FEED_EDGE_SNAPSHOT_KV_KEY = `public-feed:snapshot:v${PUBLIC_FEED_ED
 const PUBLIC_FEED_EDGE_SNAPSHOT_LANGUAGE_CODES: PublicFeedLanguageCode[] = ['en', 'fr', 'ja', 'de-CH', 'de', 'el'];
 const PUBLIC_CACHE_INVALIDATION_MAX_TARGETS = 2;
 const PUBLIC_CACHE_INVALIDATION_MAX_ATTEMPTS = 3;
-const PUBLIC_CACHE_INVALIDATION_SUBREQUESTS =
-	(PUBLIC_CACHE_INVALIDATION_MAX_TARGETS + 1) * PUBLIC_CACHE_INVALIDATION_MAX_ATTEMPTS;
-const PUBLIC_FEED_SNAPSHOT_REFRESH_SUBREQUESTS =
-	2 + PUBLIC_FEED_EDGE_SNAPSHOT_LANGUAGE_CODES.length * 3 + PUBLIC_CACHE_INVALIDATION_SUBREQUESTS;
 const DEFAULT_PUBLIC_FEED_EDGE_SNAPSHOT_LIMIT = 120;
 const HARD_MAX_PUBLIC_FEED_EDGE_SNAPSHOT_LIMIT = 250;
 const PUBLIC_FEED_EDGE_SNAPSHOT_SELECT = 'id,source,title,original_url,image_url,published_at,published_on_site_at,ai_summary,category,positivity_score';
@@ -2287,6 +2284,7 @@ async function publishPublicFeedEdgeSnapshotToKv(
 	env: Env,
 	config: RuntimeConfig,
 	refreshedAt: string | null,
+	budget?: SubrequestBudgetState,
 ): Promise<{ ok: boolean; articleCount: number }> {
 	if (!env.NUTSNEWS_KV) {
 		return { ok: false, articleCount: 0 };
@@ -2297,6 +2295,10 @@ async function publishPublicFeedEdgeSnapshotToKv(
 	let englishArticleCount = 0;
 
 	for (const languageCode of PUBLIC_FEED_EDGE_SNAPSHOT_LANGUAGE_CODES) {
+		if (budget && !trySpendSubrequestBudget(budget, 'public_feed_edge_snapshot_publish', 3)) {
+			ok = false;
+			break;
+		}
 		const articles = await fetchPublicFeedSnapshotRowsForEdge(env, config, limit, languageCode);
 
 		if (!articles) {
@@ -3635,10 +3637,6 @@ function getSummaryTranslationBuildSubrequestCost(config: RuntimeConfig, taskBud
 	}
 
 	return SUMMARY_TRANSLATION_RECOVERY_LOOKUP_SUBREQUESTS + taskBudget * getSummaryTranslationTaskSubrequestCost(config);
-}
-
-function getPublicFeedSnapshotRefreshSubrequestCost(env: Env) {
-	return env.NUTSNEWS_KV ? PUBLIC_FEED_SNAPSHOT_REFRESH_SUBREQUESTS : 2;
 }
 
 function estimateRefreshSubrequestsBeforeSummary(args: {
@@ -7159,15 +7157,20 @@ async function signPublicCacheRevalidation(
 
 async function retryCacheInvalidation(
 	operation: () => Promise<Response>,
+	budget?: SubrequestBudgetState,
 ) {
 	let lastStatus: number | null = null;
 	let lastError: unknown = null;
+	let attempts = 0;
 
 	for (let attempt = 1; attempt <= PUBLIC_CACHE_INVALIDATION_MAX_ATTEMPTS; attempt += 1) {
+		if (budget && !trySpendSubrequestBudget(budget, 'public_feed_cache_invalidation', 1)) break;
+		attempts = attempt;
 		try {
 			const response = await operation();
 			lastStatus = response.status;
 			if (response.ok) return { ok: true, attempts: attempt, status: response.status };
+			if (lastStatus < 500 && lastStatus !== 408 && lastStatus !== 429) break;
 		} catch (error) {
 			lastError = error;
 		}
@@ -7179,7 +7182,7 @@ async function retryCacheInvalidation(
 
 	return {
 		ok: false,
-		attempts: PUBLIC_CACHE_INVALIDATION_MAX_ATTEMPTS,
+		attempts,
 		status: lastStatus,
 		errorMessage: lastError ? getErrorMessage(lastError) : null,
 	};
@@ -7188,6 +7191,7 @@ async function retryCacheInvalidation(
 async function invalidateNextPublicFeedCaches(
 	env: Env,
 	requestId: string,
+	budget?: SubrequestBudgetState,
 ): Promise<PublicCacheInvalidationResult> {
 	const urls = parseCacheRevalidationUrls(env);
 	if (urls.length === 0) return { ok: true, configured: false, targetCount: 0 };
@@ -7217,7 +7221,7 @@ async function invalidateNextPublicFeedCaches(
 				'X-NutsNews-Signature': `sha256=${signature}`,
 			},
 			body: JSON.stringify({ tags }),
-		}));
+		}), budget);
 
 		ok = ok && result.ok;
 		await (result.ok ? logInfo : logWarn)(
@@ -7241,6 +7245,7 @@ async function invalidateNextPublicFeedCaches(
 async function purgeCloudflarePublicFeedCache(
 	env: Env,
 	requestId: string,
+	budget?: SubrequestBudgetState,
 ): Promise<PublicCacheInvalidationResult> {
 	const zoneId = env.CLOUDFLARE_ZONE_ID?.trim() ?? '';
 	const apiToken = (await resolveValue(env.CLOUDFLARE_CACHE_PURGE_API_TOKEN)).trim();
@@ -7261,7 +7266,7 @@ async function purgeCloudflarePublicFeedCache(
 			},
 			body: JSON.stringify({ tags: ['public-feed'] }),
 		},
-	));
+	), budget);
 
 	await (result.ok ? logInfo : logWarn)(
 		env,
@@ -7279,13 +7284,11 @@ async function purgeCloudflarePublicFeedCache(
 	return { ok: result.ok, configured: true, targetCount: 1 };
 }
 
-async function invalidatePublishedPublicFeedCaches(env: Env, refreshedAt: string | null) {
+async function invalidatePublishedPublicFeedCaches(env: Env, refreshedAt: string | null, budget?: SubrequestBudgetState) {
 	const requestId = `feed-${(await sha256Hex(`${refreshedAt ?? 'unknown'}:${getShardIndex(env)}`)).slice(0, 32)}`;
 	const startedAt = Date.now();
-	const [next, cloudflare] = await Promise.all([
-		invalidateNextPublicFeedCaches(env, requestId),
-		purgeCloudflarePublicFeedCache(env, requestId),
-	]);
+	const next = await invalidateNextPublicFeedCaches(env, requestId, budget);
+	const cloudflare = await purgeCloudflarePublicFeedCache(env, requestId, budget);
 
 	await logInfo(env, 'worker.cache.public_feed_invalidation_completed', 'Completed post-publication cache invalidation.', {
 		requestId,
@@ -7299,11 +7302,14 @@ async function invalidatePublishedPublicFeedCaches(env: Env, refreshedAt: string
 	return { next, cloudflare };
 }
 
-async function refreshPublicFeedSnapshot(env: Env, config: RuntimeConfig): Promise<PublicFeedSnapshotRefreshResult> {
+async function refreshPublicFeedSnapshot(env: Env, config: RuntimeConfig, budget?: SubrequestBudgetState): Promise<PublicFeedSnapshotRefreshResult> {
 	const startedAt = Date.now();
+	let refreshedAt: string | null = null;
+	let databaseRefreshed = false;
 
 	try {
-		const refreshedAt = await config.database.refreshPublicFeedSnapshot();
+		refreshedAt = await config.database.refreshPublicFeedSnapshot();
+		databaseRefreshed = true;
 
 		await logInfo(env, 'worker.database.public_feed_snapshot_refreshed', 'Refreshed public feed snapshot', {
 			refreshedAt,
@@ -7312,14 +7318,13 @@ async function refreshPublicFeedSnapshot(env: Env, config: RuntimeConfig): Promi
 			durationMs: Date.now() - startedAt,
 		});
 
-		const edgeSnapshotPublishingEnabled = await config.database.isRuntimeFeatureFlagEnabled('worker_public_feed_edge_snapshot_publish');
+		await invalidatePublishedPublicFeedCaches(env, refreshedAt, budget);
+		const canCheckEdgeFlag = !budget || trySpendSubrequestBudget(budget, 'public_feed_edge_snapshot_publish', 1);
+		const edgeSnapshotPublishingEnabled = canCheckEdgeFlag &&
+			await config.database.isRuntimeFeatureFlagEnabled('worker_public_feed_edge_snapshot_publish');
 		const edgeSnapshotPublishResult = edgeSnapshotPublishingEnabled
-			? await publishPublicFeedEdgeSnapshotToKv(env, config, refreshedAt)
-			: { ok: true, articleCount: 0 };
-
-		if (edgeSnapshotPublishResult.ok) {
-			await invalidatePublishedPublicFeedCaches(env, refreshedAt);
-		}
+			? await publishPublicFeedEdgeSnapshotToKv(env, config, refreshedAt, budget)
+			: { ok: canCheckEdgeFlag, articleCount: 0 };
 
 		return {
 			publicFeedSnapshotRefreshOk: true,
@@ -7330,8 +7335,8 @@ async function refreshPublicFeedSnapshot(env: Env, config: RuntimeConfig): Promi
 	} catch (error) {
 		await logError(
 			env,
-			'worker.database.public_feed_snapshot_refresh_exception',
-			'Public feed snapshot refresh threw an exception',
+			databaseRefreshed ? 'worker.public_feed_post_refresh_failed' : 'worker.database.public_feed_snapshot_refresh_exception',
+			databaseRefreshed ? 'Post-refresh public feed work threw an exception' : 'Public feed snapshot refresh threw an exception',
 			error,
 			{
 				status: getDatabaseOperationErrorStatus(error),
@@ -7343,10 +7348,10 @@ async function refreshPublicFeedSnapshot(env: Env, config: RuntimeConfig): Promi
 		);
 
 		return {
-			publicFeedSnapshotRefreshOk: false,
+			publicFeedSnapshotRefreshOk: databaseRefreshed,
 			publicFeedEdgeSnapshotPublishOk: false,
 			publicFeedEdgeSnapshotArticleCount: 0,
-			publicFeedSnapshotRefreshedAt: null,
+			publicFeedSnapshotRefreshedAt: refreshedAt,
 		};
 	}
 }
@@ -8116,7 +8121,7 @@ async function refreshArticles(env: Env, options: RefreshOptions = {}): Promise<
 	let articleSummaryPublishCount = 0;
 
 	if (articleSaveOk && articleSummaryPublishOk && articleUrlsToPublish.length > 0) {
-		articleSummaryPublishOk = trySpendSubrequestBudget(subrequestBudget, 'article_publish', 1)
+		articleSummaryPublishOk = trySpendSubrequestBudget(subrequestBudget, 'article_publish', ARTICLE_PUBLICATION_SUBREQUESTS)
 			? await publishArticlesBatch(env, config, articleUrlsToPublish)
 			: false;
 		articleSummaryPublishCount = articleSummaryPublishOk ? articleUrlsToPublish.length : 0;
@@ -8143,14 +8148,7 @@ async function refreshArticles(env: Env, options: RefreshOptions = {}): Promise<
 		};
 
 	if (shouldRefreshPublicFeedSnapshot) {
-		publicFeedSnapshotRefreshResult = trySpendSubrequestBudget(subrequestBudget, 'public_feed_snapshot_refresh', getPublicFeedSnapshotRefreshSubrequestCost(env))
-			? await refreshPublicFeedSnapshot(env, config)
-			: {
-				publicFeedSnapshotRefreshOk: false,
-				publicFeedEdgeSnapshotPublishOk: false,
-				publicFeedEdgeSnapshotArticleCount: 0,
-				publicFeedSnapshotRefreshedAt: null,
-			};
+		publicFeedSnapshotRefreshResult = await refreshPublicFeedSnapshot(env, config, subrequestBudget);
 	} else if (articleSaveOk && shouldHoldForTranslations && acceptedArticleRows.length > 0 && articleSummaryPublishCount === 0) {
 		deferSubrequestPhase(subrequestBudget, 'public_feed_snapshot_waiting_for_translation_publish');
 		publicFeedSnapshotRefreshResult = {
@@ -8830,6 +8828,7 @@ export const __test = {
 	getSummaryTranslationTaskBudgetForSubrequests,
 	normalizePublicFeedLanguageCode,
 	publishPublicFeedEdgeSnapshotToKv,
+	refreshPublicFeedSnapshot,
 	invalidateNextPublicFeedCaches,
 	purgeCloudflarePublicFeedCache,
 	signPublicCacheRevalidation,

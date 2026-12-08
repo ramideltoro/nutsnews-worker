@@ -161,6 +161,48 @@ describe("localized public feed edge snapshots", () => {
 describe("post-publication cache invalidation", () => {
 	const testRevalidationSecret = ["cache", "fixture", "signing", "value", "only"].join("-");
 
+	it("refreshes the durable feed and primary caches with eight requests left, even when failover revalidation is disabled", async () => {
+		const kv = new MemoryKv();
+		const refreshedAt = "2026-12-08T10:05:58.999Z";
+		const refreshDatabase = vi.fn().mockResolvedValue(refreshedAt);
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(new Response(null, { status: 200 }))
+			.mockResolvedValueOnce(new Response(null, { status: 402 }))
+			.mockResolvedValueOnce(new Response(null, { status: 200 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const env = {
+			NUTSNEWS_KV: kv,
+			NUTSNEWS_CACHE_REVALIDATION_URLS: "https://primary.example/revalidate,https://failover.example/revalidate",
+			NUTSNEWS_CACHE_REVALIDATION_SECRET: testRevalidationSecret,
+			CLOUDFLARE_ZONE_ID: "a".repeat(32),
+			CLOUDFLARE_CACHE_PURGE_API_TOKEN: "fixture-token",
+		};
+		const config = {
+			databaseProviderMode: "backend_postgres_primary",
+			database: {
+				provider: "backend_postgres",
+				refreshPublicFeedSnapshot: refreshDatabase,
+				isRuntimeFeatureFlagEnabled: async () => true,
+				loadPublicFeedSnapshotRowsForEdge: async () => rowsForLanguage("en"),
+			},
+		};
+		const budget = { softLimit: 45, reserve: 3, estimatedUsed: 34, deferredPhases: [] };
+		const result = await __test.refreshPublicFeedSnapshot(env as any, config as any, budget);
+		expect(refreshDatabase).toHaveBeenCalledOnce();
+		expect(result).toEqual({
+			publicFeedSnapshotRefreshOk: true,
+			publicFeedEdgeSnapshotPublishOk: false,
+			publicFeedEdgeSnapshotArticleCount: 2,
+			publicFeedSnapshotRefreshedAt: refreshedAt,
+		});
+		expect(fetchMock.mock.calls.map(([url]) => new URL(url).hostname)).toEqual([
+			"primary.example", "failover.example", "api.cloudflare.com",
+		]);
+		expect(kv.store.has(__test.getPublicFeedEdgeSnapshotKvKey("en"))).toBe(true);
+		expect(budget.estimatedUsed).toBe(41);
+		expect(budget.deferredPhases).toEqual(["public_feed_edge_snapshot_publish"]);
+	});
+
 	it("signs the same canonical request payload as the Next.js endpoint", async () => {
 		await expect(__test.signPublicCacheRevalidation(
 			testRevalidationSecret,
