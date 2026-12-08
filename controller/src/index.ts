@@ -1044,7 +1044,22 @@ export default {
       requestedMode: null,
       translationBacklogEnabled: isTranslationBacklogEnabled(env),
       wakeFailover: () => wakeFailoverStateOwner(env, requestId, "scheduled_watchdog"),
-      dispatchShard: (mode: ShardRunMode) => runShard(env, shardIndex, requestId, mode, "scheduled"),
+      dispatchShard: async (mode: ShardRunMode) => {
+        if (mode === "refresh" && env.PUBLIC_FEED_RECONCILER) {
+          try {
+            const feedReconciliation = await env.PUBLIC_FEED_RECONCILER.reconcile();
+            await (feedReconciliation.ok ? logInfo : logWarn)(
+                env,
+                "controller.public_feed_reconciled",
+                "Reconciled Cloudflare edge feed snapshots",
+                { requestId, ...feedReconciliation },
+            );
+          } catch (error) {
+            await logError(env, "controller.public_feed_reconcile_failed", "Edge feed reconciliation failed", error, { requestId });
+          }
+        }
+        return runShard(env, shardIndex, requestId, mode, "scheduled");
+      },
       onFailoverWake: ({ failoverWake, scheduling }: {
         failoverWake: FailoverWakeResult;
         scheduling: ReturnType<typeof buildIngestionSchedulingStatus>;
@@ -1067,20 +1082,6 @@ export default {
       ),
     });
     const { failoverWake, result, translationBacklogResult, scheduling } = cycle;
-
-    if (scheduling.enabled && scheduling.configurationValid && env.PUBLIC_FEED_RECONCILER) {
-      try {
-        const feedReconciliation = await env.PUBLIC_FEED_RECONCILER.reconcile();
-        await (feedReconciliation.ok ? logInfo : logWarn)(
-            env,
-            "controller.public_feed_reconciled",
-            "Reconciled Cloudflare edge feed snapshots",
-            { requestId, ...feedReconciliation },
-        );
-      } catch (error) {
-        await logError(env, "controller.public_feed_reconcile_failed", "Edge feed reconciliation failed", error, { requestId });
-      }
-    }
 
     if (cycle.status === "skipped_ingestion_disabled") {
       await logWarn(
