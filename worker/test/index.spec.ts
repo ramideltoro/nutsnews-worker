@@ -6,6 +6,24 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+describe("authenticated publisher RSS", () => {
+	it("reports a relay redirect without following it or forwarding the credential", async () => {
+		const fetchMock = vi.fn().mockResolvedValue(new Response(null, {
+			status: 302,
+			headers: { Location: "https://publisher.example/" },
+		}));
+		vi.stubGlobal("fetch", fetchMock);
+		const config = { localAiUrl: "https://ai.nutsnews.com", localAiApiKey: "test-key", rssFeedFetchTimeoutMs: 250 };
+		const feed = { source: "Smithsonian", url: "https://www.smithsonianmag.com/rss/latest_articles/" };
+		const result = await __test.fetchSingleFeed({} as any, config as any, feed as any);
+		expect(result).toMatchObject({ ok: false, errorMessage: "Publisher RSS relay unexpectedly redirected" });
+		expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+			"https://ai.nutsnews.com/publisher-rss/smithsonian/latest_articles",
+			expect.objectContaining({ redirect: "manual" }),
+		);
+	});
+});
+
 describe("controller run source telemetry", () => {
 	it("marks only controller-shaped dispatches as scheduled", () => {
 		expect(__test.getWorkerFetchRunSource(new Request("https://worker.example/", {
