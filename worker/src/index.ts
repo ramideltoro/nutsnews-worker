@@ -4829,9 +4829,13 @@ async function fetchSingleFeed(env: Env, config: RuntimeConfig, feed: RssFeed): 
 		let response = smithsonianFeed && relayKey
 			? await fetchWithTimeout(`https://ai.nutsnews.com/publisher-rss/smithsonian/${smithsonianFeed}`, {
 				headers: { ...options.headers, 'X-NutsNews-AI-Key': relayKey },
-				redirect: 'error',
+				redirect: 'manual',
 			}, timeoutMs, 'Publisher RSS fetch')
 			: null;
+		if (response && response.status >= 300 && response.status < 400) {
+			await response.body?.cancel();
+			throw new Error('Publisher RSS relay unexpectedly redirected');
+		}
 		if (!response || response.status === 404) {
 			await response?.body?.cancel();
 			response = await fetchWithTimeout(fetchUrl, options, timeoutMs, 'RSS feed fetch');
@@ -8853,6 +8857,7 @@ async function serveBackendShadowSmoke(request: Request, env: Env, requestId: st
 export const __test = {
 	createSubrequestBudget,
 	estimateRefreshSubrequestsBeforeSummary,
+	fetchSingleFeed,
 	getArticlePublishTranslationReadiness,
 	getWorkerFetchRunSource,
 	getPublicFeedEdgeSnapshotKvKey,
