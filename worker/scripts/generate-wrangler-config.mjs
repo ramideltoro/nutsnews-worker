@@ -77,11 +77,13 @@ const defaultTranslationVars = {
 	HOLD_ARTICLES_FOR_TRANSLATIONS: process.env.HOLD_ARTICLES_FOR_TRANSLATIONS ?? 'true',
 };
 
+// The public production reviewer runs on a CPU VPS. Keep headroom for cold loads and translations.
+const productionLocalAiTimeoutMs = process.env.LOCAL_AI_URL?.replace(/\/+$/, '') === 'https://ai.nutsnews.com' ? '28000' : '15000';
 const fallbackHotPathVars = allowOpenAiFallbackDeployment
 	? {
 			RSS_FEED_FETCH_TIMEOUT_MS: process.env.RSS_FEED_FETCH_TIMEOUT_MS ?? '15000',
 			ARTICLE_PAGE_FETCH_TIMEOUT_MS: process.env.ARTICLE_PAGE_FETCH_TIMEOUT_MS ?? '10000',
-			LOCAL_AI_TIMEOUT_MS: process.env.LOCAL_AI_TIMEOUT_MS ?? '15000',
+			LOCAL_AI_TIMEOUT_MS: process.env.LOCAL_AI_TIMEOUT_MS ?? productionLocalAiTimeoutMs,
 			OPENAI_TIMEOUT_MS: process.env.OPENAI_TIMEOUT_MS ?? '30000',
 		}
 	: {};
