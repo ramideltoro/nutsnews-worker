@@ -56,6 +56,9 @@ type Env = {
     timestamp?: string;
   };
   FAILOVER_CONTROLLER_STATE?: DurableObjectNamespace;
+  PUBLIC_FEED_RECONCILER?: {
+    reconcile(): Promise<{ ok: boolean; articleCount?: number; skipped?: boolean }>;
+  };
   SHARD_COUNT?: string;
   SHARD_RUN_INTERVAL_MINUTES?: string;
   SHARD_WORKER_PREFIX?: string;
@@ -1064,6 +1067,20 @@ export default {
       ),
     });
     const { failoverWake, result, translationBacklogResult, scheduling } = cycle;
+
+    if (scheduling.enabled && scheduling.configurationValid && env.PUBLIC_FEED_RECONCILER) {
+      try {
+        const feedReconciliation = await env.PUBLIC_FEED_RECONCILER.reconcile();
+        await (feedReconciliation.ok ? logInfo : logWarn)(
+            env,
+            "controller.public_feed_reconciled",
+            "Reconciled Cloudflare edge feed snapshots",
+            { requestId, ...feedReconciliation },
+        );
+      } catch (error) {
+        await logError(env, "controller.public_feed_reconcile_failed", "Edge feed reconciliation failed", error, { requestId });
+      }
+    }
 
     if (cycle.status === "skipped_ingestion_disabled") {
       await logWarn(

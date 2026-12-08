@@ -21,6 +21,9 @@ const OLLAMA_NUM_CTX = Number(process.env.OLLAMA_NUM_CTX ?? "2048");
 const OLLAMA_NUM_PREDICT = Number(process.env.OLLAMA_NUM_PREDICT ?? "320");
 const OLLAMA_TEMPERATURE = Number(process.env.OLLAMA_TEMPERATURE ?? "0");
 const SERVICE_STARTED_AT = new Date().toISOString();
+const SMITHSONIAN_FEEDS = new Set([
+  "latest_articles", "science-nature", "innovation", "travel", "articles", "arts-culture", "smart-news",
+]);
 
 function jsonResponse(res, statusCode, body) {
   const payload = JSON.stringify(body);
@@ -163,6 +166,35 @@ function isAuthorized(req) {
   }
 
   return normalizeHeaderValue(req.headers["x-nutsnews-ai-key"]) === LOCAL_AI_API_KEY;
+}
+
+async function servePublisherFeed(req, res, feed) {
+  if (!isAuthorized(req)) return jsonResponse(res, 401, { error: "Unauthorized" });
+  if (!SMITHSONIAN_FEEDS.has(feed)) return jsonResponse(res, 404, { error: "Publisher feed not found" });
+
+  try {
+    const response = await fetch(`https://www.smithsonianmag.com/rss/${feed}/`, {
+      headers: { "User-Agent": "NutsNewsBot/1.0", Accept: "application/rss+xml, application/xml" },
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!response.ok || !response.body || !/^(?:application|text)\/(?:rss\+)?xml\b/i.test(contentType)) {
+      await response.body?.cancel();
+      return jsonResponse(res, response.ok ? 502 : response.status, { error: "Publisher feed unavailable" });
+    }
+    const parts = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > 512 * 1024) return jsonResponse(res, 502, { error: "Publisher feed exceeds response limit" });
+      parts.push(chunk);
+    }
+    res.writeHead(200, { "content-type": "application/rss+xml; charset=utf-8", "cache-control": "no-store" });
+    res.end(Buffer.concat(parts, size));
+  } catch {
+    return jsonResponse(res, 502, { error: "Publisher feed request failed" });
+  }
 }
 
 function normalizeScore(value) {
@@ -717,6 +749,11 @@ async function handleTranslate(req, res) {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+
+  const publisherFeedPrefix = "/publisher-rss/smithsonian/";
+  if (req.method === "GET" && url.pathname.startsWith(publisherFeedPrefix)) {
+    return servePublisherFeed(req, res, url.pathname.slice(publisherFeedPrefix.length));
+  }
 
   if (req.method === "GET" && url.pathname === "/health") {
     await handleHealth(res);

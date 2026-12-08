@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from 'cloudflare:workers';
 import { flushBetterStackLogs, logError, logInfo, logWarn } from './logger';
 import { RUNTIME_FEATURE_FLAGS, isRuntimeFeatureFlagEnabled } from './runtimeFeatureFlags';
 import { validateLocalizedSummaryCandidate } from './translationQuality';
@@ -2361,6 +2362,18 @@ async function publishPublicFeedEdgeSnapshotToKv(
 	}
 
 	return { ok, articleCount: englishArticleCount };
+}
+
+export class PublicFeedReconciler extends WorkerEntrypoint<Env> {
+	async reconcile() {
+		const env = this.env;
+		if (isProductionWritesPaused(env)) return { ok: true, skipped: true };
+		const config = await getRuntimeConfig(env);
+		if (!await config.database.isRuntimeFeatureFlagEnabled('worker_public_feed_edge_snapshot_publish')) {
+			return { ok: true, skipped: true };
+		}
+		return publishPublicFeedEdgeSnapshotToKv(env, config, null);
+	}
 }
 
 async function readPublicFeedEdgeSnapshotFromKv(env: Env, languageCode: PublicFeedLanguageCode) {
@@ -4802,15 +4815,27 @@ async function buildShadowComparisonSummary(value: unknown) {
 	};
 }
 
-async function fetchSingleFeed(env: Env, feed: RssFeed, timeoutMs: number): Promise<FeedFetchResult> {
+async function fetchSingleFeed(env: Env, config: RuntimeConfig, feed: RssFeed): Promise<FeedFetchResult> {
 	const startedAt = Date.now();
+	const fetchUrl = feed.url === 'https://www.goodnewsnetwork.org/category/news/good-earth/feed/'
+		? 'https://www.goodnewsnetwork.org/category/news/inspiring/earth/feed/'
+		: feed.url;
+	const smithsonianFeed = /^https:\/\/www\.smithsonianmag\.com\/rss\/([a-z_-]+)\/$/.exec(fetchUrl)?.[1];
+	const relayKey = config.localAiUrl.replace(/\/$/, '') === 'https://ai.nutsnews.com' && getSafeHeaderValue(config.localAiApiKey);
+	const options = { headers: { 'User-Agent': 'NutsNewsBot/1.0' } };
+	const timeoutMs = config.rssFeedFetchTimeoutMs;
 
 	try {
-		const response = await fetchWithTimeout(feed.url, {
-			headers: {
-				'User-Agent': 'NutsNewsBot/1.0',
-			},
-		}, timeoutMs, 'RSS feed fetch');
+		let response = smithsonianFeed && relayKey
+			? await fetchWithTimeout(`https://ai.nutsnews.com/publisher-rss/smithsonian/${smithsonianFeed}`, {
+				headers: { ...options.headers, 'X-NutsNews-AI-Key': relayKey },
+				redirect: 'error',
+			}, timeoutMs, 'Publisher RSS fetch')
+			: null;
+		if (!response || response.status === 404) {
+			await response?.body?.cancel();
+			response = await fetchWithTimeout(fetchUrl, options, timeoutMs, 'RSS feed fetch');
+		}
 
 		if (!response.ok) {
 			const errorText = await readResponseTextSafely(response);
@@ -4873,11 +4898,11 @@ async function fetchSingleFeed(env: Env, feed: RssFeed, timeoutMs: number): Prom
 
 async function fetchRssArticles(
 	env: Env,
+	config: RuntimeConfig,
 	feeds: RssFeed[],
 	positiveSources: Set<string>,
-	timeoutMs: number,
 ): Promise<RssFetchResult> {
-	const feedResults = await Promise.all(feeds.map((feed) => fetchSingleFeed(env, feed, timeoutMs)));
+	const feedResults = await Promise.all(feeds.map((feed) => fetchSingleFeed(env, config, feed)));
 	const failedFeeds = feedResults
 		.filter((result) => !result.ok)
 		.map((result) => ({
@@ -6806,7 +6831,7 @@ function buildFeedOutcomeCounts(reviewedArticles: ReviewedArticleResult[]): Map<
 	return countsBySource;
 }
 
-async function getFeedHealthSnapshots(env: Env, config: RuntimeConfig): Promise<Map<string, FeedHealthSnapshotRow>> {
+async function getFeedHealthSnapshots(env: Env, config: RuntimeConfig): Promise<Map<string, FeedHealthSnapshotRow> | null> {
 	const startedAt = Date.now();
 
 	try {
@@ -6821,7 +6846,7 @@ async function getFeedHealthSnapshots(env: Env, config: RuntimeConfig): Promise<
 			durationMs: Date.now() - startedAt,
 		});
 
-		return new Map();
+		return null;
 	}
 }
 
@@ -6875,6 +6900,19 @@ function buildFeedHealthRows(
 			updated_at: checkedAtIso,
 		};
 	});
+}
+
+async function persistFeedHealth(
+	env: Env,
+	config: RuntimeConfig,
+	results: FeedFetchResult[],
+	outcomes: Map<string, FeedOutcomeCounts>,
+	budget: SubrequestBudgetState,
+) {
+	if (results.length === 0) return true;
+	if (!trySpendSubrequestBudget(budget, 'feed_health_save', FEED_HEALTH_PERSISTENCE_SUBREQUESTS)) return false;
+	const previous = await getFeedHealthSnapshots(env, config);
+	return previous !== null && saveFeedHealthBatch(env, config, buildFeedHealthRows(results, outcomes, previous, new Date()));
 }
 
 async function saveFeedHealthBatch(env: Env, config: RuntimeConfig, feedHealthRows: FeedHealthUpsert[]): Promise<boolean> {
@@ -7737,7 +7775,7 @@ async function refreshArticles(env: Env, options: RefreshOptions = {}): Promise<
 
 	const positiveSources = new Set(shardFeeds.filter((feed) => feed.is_positive_source).map((feed) => feed.source));
 
-	const rssFetchResult = await fetchRssArticles(env, shardFeeds, positiveSources, config.rssFeedFetchTimeoutMs);
+	const rssFetchResult = await fetchRssArticles(env, config, shardFeeds, positiveSources);
 	const fetchedArticles = rssFetchResult.articles;
 	const candidateArticles = fetchedArticles.slice(0, MAX_CANDIDATES_PER_RUN);
 	const candidateUrls = candidateArticles.map((article) => article.url);
@@ -7795,6 +7833,7 @@ async function refreshArticles(env: Env, options: RefreshOptions = {}): Promise<
 			redisWorkerLockExtended: false,
 			redisAiReviewLockEnabled: false,
 		}));
+		const feedHealthSaveOk = await persistFeedHealth(env, config, rssFetchResult.feedResults, new Map(), subrequestBudget);
 
 		await logWarn(env, 'worker.backpressure.expensive_work_deferred', 'Worker refresh deferred expensive work because ingestion backpressure limits were reached', {
 			shardIndex,
@@ -7879,7 +7918,7 @@ async function refreshArticles(env: Env, options: RefreshOptions = {}): Promise<
 			publicFeedEdgeSnapshotPublishOk: false,
 			publicFeedEdgeSnapshotArticleCount: 0,
 			publicFeedSnapshotRefreshedAt: null,
-			feedHealthSaveOk: false,
+			feedHealthSaveOk,
 			aiUsageSaveOk: false,
 			openAiModel: OPENAI_MODEL,
 			openAiCallCount: 0,
@@ -8044,6 +8083,7 @@ async function refreshArticles(env: Env, options: RefreshOptions = {}): Promise<
 		redisWorkerLockExtended: Boolean(options.workerLock?.enabled && redisWorkerLockExtended),
 		redisAiReviewLockEnabled: aiReviewLockResult.enabled && articlesEligibleForAi.length > 0,
 	}));
+	const feedHealthSaveOk = await persistFeedHealth(env, config, rssFetchResult.feedResults, feedOutcomeCounts, subrequestBudget);
 
 	const configuredSummaryTranslationTaskBudget = getSummaryTranslationTaskBudget(config);
 	const subrequestSummaryTranslationTaskBudget = articleSaveOk
@@ -8215,14 +8255,6 @@ async function refreshArticles(env: Env, options: RefreshOptions = {}): Promise<
 			shardIndex,
 			reviewRowsEligibleForKvProcessedCache.map((row) => row.original_url),
 		)
-		: false;
-
-	const feedHealthSaveOk = trySpendSubrequestBudget(subrequestBudget, 'feed_health_save', rssFetchResult.feedResults.length > 0 ? FEED_HEALTH_PERSISTENCE_SUBREQUESTS : 0)
-		? await (async () => {
-			const previousFeedHealth = await getFeedHealthSnapshots(env, config);
-			const feedHealthRows = buildFeedHealthRows(rssFetchResult.feedResults, feedOutcomeCounts, previousFeedHealth, new Date());
-			return saveFeedHealthBatch(env, config, feedHealthRows);
-		})()
 		: false;
 
 	const openAiReviewedArticles = aiReviewedArticles.filter((reviewedArticle) => reviewedArticle.aiProvider === 'openai');

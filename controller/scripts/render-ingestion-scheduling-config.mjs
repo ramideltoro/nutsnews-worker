@@ -37,6 +37,7 @@ function protectedControllerScope(config) {
     preview_urls: config.preview_urls,
     observability: config.observability,
     version_metadata: config.version_metadata,
+    services: config.services ?? null,
     durable_objects: config.durable_objects,
     migrations: config.migrations,
     triggers: config.triggers,

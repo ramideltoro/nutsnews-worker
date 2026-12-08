@@ -201,6 +201,14 @@ describe("post-publication cache invalidation", () => {
 		expect(kv.store.has(__test.getPublicFeedEdgeSnapshotKvKey("en"))).toBe(true);
 		expect(budget.estimatedUsed).toBe(41);
 		expect(budget.deferredPhases).toEqual(["public_feed_edge_snapshot_publish"]);
+		expect(kv.store.has(__test.getPublicFeedEdgeSnapshotKvKey("el"))).toBe(false);
+
+		const reconciliation = await __test.publishPublicFeedEdgeSnapshotToKv(env as any, config as any, null);
+		expect(reconciliation.ok).toBe(true);
+		for (const language of ["en", "fr", "ja", "de-CH", "de", "el"] as const) {
+			expect(kv.store.has(__test.getPublicFeedEdgeSnapshotKvKey(language))).toBe(true);
+		}
+		expect(refreshDatabase).toHaveBeenCalledOnce();
 	});
 
 	it("signs the same canonical request payload as the Next.js endpoint", async () => {
